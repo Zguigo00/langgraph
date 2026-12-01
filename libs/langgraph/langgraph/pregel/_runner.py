@@ -85,7 +85,8 @@ class FuturesDict(Generic[F, E], dict[F, PregelExecutableTask | None]):
     counter: int
     done: set[F]
     failed: set[F]
-    after_commit_callbacks: dict[F, list[Callable[[F], None]]]
+    after_commit_callbacks: dict[F, list[Callable[[F, BaseException | None], None]]]
+    commit_exceptions: dict[F, BaseException]
     lock: threading.Lock
 
     def __init__(
@@ -106,7 +107,10 @@ class FuturesDict(Generic[F, E], dict[F, PregelExecutableTask | None]):
         self.counter = 0
         self.done: set[F] = set()
         self.failed: set[F] = set()
-        self.after_commit_callbacks: dict[F, list[Callable[[F], None]]] = {}
+        self.after_commit_callbacks: dict[
+            F, list[Callable[[F, BaseException | None], None]]
+        ] = {}
+        self.commit_exceptions: dict[F, BaseException] = {}
 
     def __setitem__(
         self,
@@ -123,14 +127,15 @@ class FuturesDict(Generic[F, E], dict[F, PregelExecutableTask | None]):
     def add_after_commit_callback(
         self,
         fut: F,
-        callback: Callable[[F], None],
+        callback: Callable[[F, BaseException | None], None],
     ) -> None:
         with self.lock:
             already_done = fut in self.done
+            commit_exc = self.commit_exceptions.get(fut)
             if not already_done:
                 self.after_commit_callbacks.setdefault(fut, []).append(callback)
         if already_done:
-            callback(fut)
+            callback(fut, commit_exc)
 
     def on_done(
         self,
@@ -138,13 +143,18 @@ class FuturesDict(Generic[F, E], dict[F, PregelExecutableTask | None]):
         fut: F,
     ) -> None:
         # Called automatically by future.add_done_callback registered in __setitem__.
-        after_callbacks: Sequence[Callable[[F], None]] = ()
+        after_callbacks: Sequence[Callable[[F, BaseException | None], None]] = ()
+        commit_exc: BaseException | None = None
         try:
             if cb := self.callback():
                 cb(task, _exception(fut))
+        except BaseException as exc:
+            commit_exc = exc
         finally:
             with self.lock:
                 self.done.add(fut)
+                if commit_exc is not None:
+                    self.commit_exceptions[fut] = commit_exc
                 self.counter -= 1
                 # Only a future that raised can meet the stop condition, so check
                 # those instead of every done future (quadratic in wide steps).
@@ -155,8 +165,15 @@ class FuturesDict(Generic[F, E], dict[F, PregelExecutableTask | None]):
                 # stop condition is met (for example, a non-handled fatal exception).
                 if self.counter == 0 or self.should_stop(self.failed):
                     self.event.set()
-        for after_cb in after_callbacks:
-            after_cb(fut)
+            for after_cb in after_callbacks:
+                after_cb(fut, commit_exc)
+        if commit_exc is not None and not (
+            isinstance(commit_exc, Exception)
+            and after_callbacks
+            and not fut.cancelled()
+            and fut.exception() is None
+        ):
+            raise commit_exc
 
 
 class PregelRunner:
@@ -779,7 +796,14 @@ def _chain_task_future(
     def _on_write_done(src: AnyFuture, write_fut: AnyFuture) -> None:
         _deliver(src, write_fut)
 
-    def _on_source_committed(src: AnyFuture) -> None:
+    def _on_source_committed(
+        src: AnyFuture, commit_exc: BaseException | None = None
+    ) -> None:
+        if commit_exc is not None and not src.cancelled() and src.exception() is None:
+            err_fut: concurrent.futures.Future[Any] = concurrent.futures.Future()
+            err_fut.set_exception(commit_exc)
+            copy_future_state(err_fut, destination)
+            return
         write_fut: AnyFuture | None = None
         if get_write_fut is not None and (getter := get_write_fut()) is not None:
             write_fut = getter(task_id)
@@ -883,20 +907,33 @@ def _call(
             # exceptions for call() tasks are raised into the parent task
             # so we should not re-raise at the end of the tick
             SKIP_RERAISE_SET.add(fut)
+            # Chain before registering `on_done` so `after_commit_callbacks` is
+            # already populated even if `fut` completes immediately on another thread.
+            dest: concurrent.futures.Future[Any] = concurrent.futures.Future()
+            _chain_task_future(
+                fut,
+                dest,
+                futures=futures(),
+                tracked=True,
+                get_write_fut=get_write_fut,
+                task_id=task_id,
+            )
             futures()[fut] = next_task  # type: ignore[index]
-            tracked = True
+            return dest
     if fut is None:
         return chain_future(cast(AnyFuture, fut), concurrent.futures.Future())
     # return a chained future to ensure commit() callback (and durable write in
     # `durability="sync"` mode) finishes before the returned future is resolved
-    return _chain_task_future(
+    dest = concurrent.futures.Future()
+    _chain_task_future(
         fut,
-        concurrent.futures.Future(),
+        dest,
         futures=futures(),
         tracked=tracked,
         get_write_fut=get_write_fut,
         task_id=task_id,
     )
+    return dest
 
 
 def _acall(
@@ -1052,8 +1089,18 @@ async def _acall_impl(
                 # exceptions for call() tasks are raised into the parent task
                 # so we should not re-raise at the end of the tick
                 SKIP_RERAISE_SET.add(fut)
+                # Chain before registering `on_done` so `after_commit_callbacks` is
+                # already populated before `on_done` can run.
+                _chain_task_future(
+                    fut,
+                    destination,
+                    futures=futures(),
+                    tracked=True,
+                    get_write_fut=get_write_fut,
+                    task_id=task_id,
+                )
                 futures()[fut] = next_task  # type: ignore[index]
-                tracked = True
+                return
         if fut is not None:
             _chain_task_future(
                 fut,

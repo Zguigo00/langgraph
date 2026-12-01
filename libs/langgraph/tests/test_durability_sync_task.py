@@ -15,6 +15,7 @@ from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
 
 from langgraph._internal._constants import RETURN
 from langgraph.func import entrypoint, task
+from langgraph.pregel._loop import AsyncPregelLoop, SyncPregelLoop
 
 pytestmark = pytest.mark.anyio
 
@@ -338,3 +339,62 @@ async def test_async_durability_sqlite_persists_checkpoint_and_task_write_on_dis
         cfg = {"configurable": {"thread_id": "t-asqlite"}}
         assert await workflow.ainvoke(1, cfg, durability="sync") == "ok"
         assert calls == 1
+
+
+def test_sync_task_future_does_not_hang_if_commit_raises(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    saver = InMemorySaver()
+    orig_loop_put_writes = SyncPregelLoop.put_writes
+
+    def failing_loop_put_writes(
+        self: SyncPregelLoop, task_id: str, writes: Any, *, cached: bool = False
+    ) -> None:
+        if any(ch == RETURN for ch, _ in writes):
+            raise RuntimeError("commit failed synchronously")
+        orig_loop_put_writes(self, task_id, writes, cached=cached)
+
+    monkeypatch.setattr(SyncPregelLoop, "put_writes", failing_loop_put_writes)
+
+    @task
+    def side_effect() -> str:
+        return "done"
+
+    @entrypoint(checkpointer=saver)
+    def workflow(x: int) -> str:
+        return side_effect().result(timeout=5.0)
+
+    cfg = {"configurable": {"thread_id": "t-commit-err-sync"}}
+    with caplog.at_level("ERROR", logger="concurrent.futures"):
+        with pytest.raises(RuntimeError, match="commit failed synchronously"):
+            workflow.invoke(1, cfg, durability="sync")
+    assert not caplog.records
+
+
+async def test_async_task_future_does_not_hang_if_commit_raises(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    saver = InMemorySaver()
+    orig_loop_put_writes = AsyncPregelLoop.put_writes
+
+    def failing_loop_put_writes(
+        self: AsyncPregelLoop, task_id: str, writes: Any, *, cached: bool = False
+    ) -> None:
+        if any(ch == RETURN for ch, _ in writes):
+            raise RuntimeError("async commit failed synchronously")
+        orig_loop_put_writes(self, task_id, writes, cached=cached)
+
+    monkeypatch.setattr(AsyncPregelLoop, "put_writes", failing_loop_put_writes)
+
+    @task
+    async def side_effect() -> str:
+        return "done"
+
+    @entrypoint(checkpointer=saver)
+    async def workflow(x: int) -> str:
+        return await asyncio.wait_for(side_effect(), timeout=5.0)
+
+    cfg = {"configurable": {"thread_id": "t-commit-err-async"}}
+    with pytest.raises(RuntimeError, match="async commit failed synchronously"):
+        await workflow.ainvoke(1, cfg, durability="sync")
