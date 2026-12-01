@@ -4,6 +4,7 @@ progressing under `durability="sync"`."""
 from __future__ import annotations
 
 import asyncio
+import sqlite3
 import threading
 from pathlib import Path
 from typing import Any
@@ -338,6 +339,102 @@ async def test_async_durability_sqlite_persists_checkpoint_and_task_write_on_dis
 
         cfg = {"configurable": {"thread_id": "t-asqlite"}}
         assert await workflow.ainvoke(1, cfg, durability="sync") == "ok"
+        assert calls == 1
+
+
+def _snapshot_sqlite(src_path: str, dst_path: str) -> None:
+    """Copy the currently committed SQLite state via an independent connection."""
+    with sqlite3.connect(src_path) as src, sqlite3.connect(dst_path) as dst:
+        src.backup(dst)
+
+
+def test_sync_durability_sqlite_resume_after_task_does_not_replay(
+    tmp_path: Path,
+) -> None:
+    db_path = str(tmp_path / "live_sync.sqlite")
+    crash_db_path = str(tmp_path / "crash_sync.sqlite")
+    calls = 0
+
+    @task
+    def side_effect() -> str:
+        nonlocal calls
+        calls += 1
+        return "done"
+
+    def make_workflow(cp: SqliteSaver, *, snapshot: bool) -> Any:
+        @entrypoint(checkpointer=cp)
+        def workflow(x: int) -> str:
+            assert side_effect().result() == "done"
+            if snapshot:
+                # Snapshot on-disk state right after the task future resolves to
+                # simulate an immediate process crash before the entrypoint finishes.
+                _snapshot_sqlite(db_path, crash_db_path)
+            return "ok"
+
+        return workflow
+
+    cfg = {"configurable": {"thread_id": "t-resume-sync"}}
+    with SqliteSaver.from_conn_string(db_path) as saver:
+        assert (
+            make_workflow(saver, snapshot=True).invoke(1, cfg, durability="sync")
+            == "ok"
+        )
+        assert calls == 1
+
+    # Resume from the pre-completion crash snapshot on a fresh checkpointer:
+    # the initial checkpoint must exist and side_effect must not rerun.
+    with SqliteSaver.from_conn_string(crash_db_path) as resumed_saver:
+        assert (
+            make_workflow(resumed_saver, snapshot=False).invoke(
+                None, cfg, durability="sync"
+            )
+            == "ok"
+        )
+        assert calls == 1
+
+
+async def test_async_durability_sqlite_resume_after_task_does_not_replay(
+    tmp_path: Path,
+) -> None:
+    db_path = str(tmp_path / "live_async.sqlite")
+    crash_db_path = str(tmp_path / "crash_async.sqlite")
+    calls = 0
+
+    @task
+    async def side_effect() -> str:
+        nonlocal calls
+        calls += 1
+        return "done"
+
+    def make_workflow(cp: AsyncSqliteSaver, *, snapshot: bool) -> Any:
+        @entrypoint(checkpointer=cp)
+        async def workflow(x: int) -> str:
+            assert await side_effect() == "done"
+            if snapshot:
+                # Snapshot on-disk state right after awaiting the task to simulate
+                # an immediate crash before the entrypoint returns.
+                _snapshot_sqlite(db_path, crash_db_path)
+            return "ok"
+
+        return workflow
+
+    cfg = {"configurable": {"thread_id": "t-resume-async"}}
+    async with AsyncSqliteSaver.from_conn_string(db_path) as saver:
+        assert (
+            await make_workflow(saver, snapshot=True).ainvoke(1, cfg, durability="sync")
+            == "ok"
+        )
+        assert calls == 1
+
+    # Resume from the crash snapshot on a fresh AsyncSqliteSaver:
+    # must not fail with EmptyInputError and must not rerun side_effect.
+    async with AsyncSqliteSaver.from_conn_string(crash_db_path) as resumed_saver:
+        assert (
+            await make_workflow(resumed_saver, snapshot=False).ainvoke(
+                None, cfg, durability="sync"
+            )
+            == "ok"
+        )
         assert calls == 1
 
 
